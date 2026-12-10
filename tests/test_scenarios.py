@@ -104,3 +104,56 @@ def test_encrypted_scenario_is_reproducible():
     assert a.committee == b.committee
     assert a.block.order_commitment == b.block.order_commitment
     assert a.mempool_view[0].ciphertext != c.mempool_view[0].ciphertext
+
+
+# ---------------------------------------------------------------------------
+# 多人模擬（圖四）與解密訊息數（圖三）
+# ---------------------------------------------------------------------------
+
+from mev.sim import (measure_decrypt_messages, population_users, run_population,  # noqa: E402
+                     run_population_sweep)
+
+
+def test_population_users_reproducible_and_in_range():
+    a, b = population_users(50, seed=3), population_users(50, seed=3)
+    assert a == b
+    assert a != population_users(50, seed=4)
+    for u in a:
+        assert 1_000 <= u.amount <= 50_000
+        assert 0.005 <= u.slippage <= 0.05
+        assert 0 <= u.u < 1
+
+
+def test_population_no_encryption_matches_run_scenario():
+    res = run_population(n_blocks=6, encrypt_rate=0.0, seed=1)
+    assert res.n_encrypted == 0
+    for u, b in zip(population_users(6, seed=1), res.blocks):
+        single = run_scenario(u.amount, u.slippage, encrypted=False, collusion=False, seed=u.seed)
+        assert b.attacker_profit == single.attacker_profit
+        assert b.loss_pct == single.loss_pct
+    assert res.total_attacker_profit > 0
+
+
+def test_population_full_encryption_stops_attacks():
+    res = run_population(n_blocks=3, encrypt_rate=1.0, seed=1)
+    assert res.n_encrypted == 3
+    assert res.total_attacker_profit == 0
+    assert res.n_sandwiched == 0
+    assert res.mean_loss_pct_unencrypted is None
+    assert all(b.loss_pct == pytest.approx(0, abs=1e-9) for b in res.blocks)
+
+
+def test_population_sweep_uses_same_users_across_rates():
+    low, high = run_population_sweep(8, [0.25, 0.75], seed=2)
+    for a, b in zip(low.blocks, high.blocks):
+        assert (a.amount, a.slippage) == (b.amount, b.slippage)
+        # 比例變高時，原本加密的人仍然加密
+        assert not a.encrypted or b.encrypted
+        if a.encrypted == b.encrypted:
+            assert a == b
+
+
+@pytest.mark.parametrize("n,t,B", [(3, 2, 2), (5, 3, 4)])
+def test_measure_decrypt_messages_counts(n, t, B):
+    assert measure_decrypt_messages(n, t, B, all_members=False, seed=0) == B * t
+    assert measure_decrypt_messages(n, t, B, all_members=True, seed=0) == B * n

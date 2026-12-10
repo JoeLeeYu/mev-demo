@@ -1,4 +1,7 @@
-streamlit>=1.30
+# 版本下限對齊實際測試過的環境（Python 3.11）；app.py 用到 st.html、container key、width="stretch" 等較新的 API
+streamlit>=1.68,<2
+altair>=6.0
+pandas>=2.2
 cryptography>=42.0
 matplotlib>=3.8
 pytest>=8.0
