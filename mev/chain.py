@@ -3,19 +3,20 @@
 區塊流程（先承諾順序，再解密）：
   1. 排序：Builder 決定最終順序（加密交易此時仍是密文）
   2. 承諾：公開 order_commitment
-  3. 部分解密：委員確認承諾已公開後才交出部分解密（M3 實作）
-  4. 合併並執行：依承諾的順序在 Pool 上執行
-
-M1 只處理明文交易；加密交易在 M3 之前一律標記為 failed。
+  3. 部分解密：委員確認承諾已公開、且交易在承諾的順序裡，才交出部分解密（附 DLEQ 證明）
+  4. 合併並執行：湊滿 t 份合格的部分解密就合併、解密，依承諾的順序在 Pool 上執行
 """
 
 from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import random
 from dataclasses import dataclass, field
 from typing import Any, Union
 
+from mev import threshold as th
 from mev.amm import Pool, SlippageError
 
 SWAP = "swap"
@@ -64,7 +65,10 @@ class Tx:
 
 @dataclass(frozen=True)
 class MempoolEntry:
-    """攻擊者從 mempool 看得到的內容。加密交易只有 metadata。"""
+    """攻擊者從 mempool 看得到的內容。
+
+    加密交易只有 metadata 和密文本身（密文本來就公開廣播，只是看不懂）；kind、payload 是 None。
+    """
 
     tx_id: str
     sender: str
@@ -73,6 +77,7 @@ class MempoolEntry:
     kind: str | None
     payload: dict | None
     ciphertext_len: int | None
+    ciphertext: Any = None
 
 
 class Mempool:
@@ -94,6 +99,7 @@ class Mempool:
                 entries.append(MempoolEntry(
                     tx_id=tx.tx_id, sender=tx.sender, fee_bid=tx.fee_bid, encrypted=True,
                     kind=None, payload=None, ciphertext_len=len(tx.ciphertext),
+                    ciphertext=tx.ciphertext,
                 ))
             else:
                 entries.append(MempoolEntry(
@@ -111,6 +117,38 @@ class Mempool:
 
     def __len__(self) -> int:
         return len(self._txs)
+
+
+# ---------------------------------------------------------------------------
+# 加密交易
+# ---------------------------------------------------------------------------
+
+def tx_aad(tx_id: str, sender: str, fee_bid: float) -> bytes:
+    """加密交易的 AAD：把公開的 metadata 綁進認證標籤。"""
+    return th.encode_aad(tx_id, sender, fee_bid)
+
+
+def encrypt_tx(tx_id: str, sender: str, kind: str, payload: dict, fee_bid: float,
+               pk: int, rng: random.Random | None = None) -> Tx:
+    """用委員會的門檻公鑰加密交易內容。
+
+    明文 = json.dumps({"kind", "payload"}, sort_keys=True) 的 UTF-8 bytes；kind 也屬於秘密內容。
+    """
+    if kind not in KINDS:
+        raise ValueError(f"{tx_id}：未知的交易類型 {kind!r}")
+    plaintext = json.dumps({"kind": kind, "payload": payload}, sort_keys=True).encode("utf-8")
+    ct = th.encrypt(pk, plaintext, tx_aad(tx_id, sender, fee_bid), rng=rng)
+    return Tx(tx_id=tx_id, sender=sender, kind=None, payload=None, fee_bid=fee_bid,
+              encrypted=True, ciphertext=ct)
+
+
+def decode_plaintext(plaintext: bytes) -> tuple[str, dict]:
+    """把解密結果還原成 (kind, payload)；格式不對時丟出 ValueError。"""
+    obj = json.loads(plaintext.decode("utf-8"))
+    kind, payload = obj["kind"], obj["payload"]
+    if kind not in KINDS or not isinstance(payload, dict):
+        raise ValueError("解密內容格式錯誤")
+    return kind, payload
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +191,123 @@ def compute_order_commitment(tx_ids: list[str]) -> str:
         h.update(len(b).to_bytes(4, "big"))
         h.update(b)
     return h.hexdigest()
+
+
+class CommitmentBoard:
+    """公告板：Builder 在這裡公開 order_commitment 和它對應的交易順序。"""
+
+    def __init__(self) -> None:
+        self._orders: dict[str, tuple[str, ...]] = {}
+
+    def publish(self, commitment: str, order: list[str]) -> None:
+        if compute_order_commitment(order) != commitment:
+            raise ValueError("order_commitment 和公布的順序不一致")
+        self._orders[commitment] = tuple(order)
+
+    def is_published(self, commitment: str) -> bool:
+        return commitment in self._orders
+
+    def order_of(self, commitment: str) -> tuple[str, ...]:
+        return self._orders[commitment]
+
+
+# ---------------------------------------------------------------------------
+# 委員會
+# ---------------------------------------------------------------------------
+
+class CommitteeRefusalError(Exception):
+    """委員拒絕交出部分解密。"""
+
+
+class CommitmentNotPublishedError(CommitteeRefusalError):
+    """順序承諾尚未公開。"""
+
+
+class TxNotCommittedError(CommitteeRefusalError):
+    """要解密的交易不在已承諾的順序裡。"""
+
+
+class CommitteeMember:
+    def __init__(self, index: int, share: int, vk: int, malicious: bool = False):
+        self.index = index
+        self._share = share
+        self.vk = vk
+        self.malicious = malicious  # 測試用：交出錯誤的部分解密
+
+    def partial_decrypt(self, tx: Tx, commitment: str, board: CommitmentBoard,
+                        rng: random.Random | None = None) -> tuple[int, th.DLEQProof]:
+        """先檢查順序承諾已公開、交易在承諾的順序裡，才交出 d_i 和 DLEQ 證明。"""
+        if not board.is_published(commitment):
+            raise CommitmentNotPublishedError(
+                f"委員 {self.index}：順序承諾尚未公開，拒絕對 {tx.tx_id} 部分解密")
+        if tx.tx_id not in board.order_of(commitment):
+            raise TxNotCommittedError(
+                f"委員 {self.index}：{tx.tx_id} 不在已承諾的順序裡，拒絕部分解密")
+        d_i, proof = th.partial_decrypt_with_proof(self._share, tx.ciphertext.c1, rng)
+        if self.malicious:
+            d_i = d_i * th.G % th.P  # 交出錯誤的份額，DLEQ 會對不上
+        return d_i, proof
+
+
+@dataclass
+class DecryptOutcome:
+    ok: bool
+    kind: str | None = None
+    payload: dict | None = None
+    used: list[int] = field(default_factory=list)
+    rejected: list[int] = field(default_factory=list)
+    error: str | None = None
+
+
+class Committee:
+    """n 位委員、門檻 t。金鑰由 dealer 產生（報告中說明真實系統用 DKG 或 Silent Setup）。"""
+
+    def __init__(self, n: int = 5, t: int = 3, rng: random.Random | None = None):
+        self.n, self.t = n, t
+        self.pk, shares, self.vks = th.keygen(n, t, rng=rng)
+        self.members = {i: CommitteeMember(i, shares[i], self.vks[i]) for i in shares}
+
+    def shares_of(self, indices) -> dict[int, int]:
+        """第三幕用：串通的委員把份額交給攻擊者。"""
+        return {i: self.members[i]._share for i in indices}
+
+    def decrypt_tx(self, tx: Tx, commitment: str, board: CommitmentBoard,
+                   member_order: list[int], rng: random.Random | None = None) -> DecryptOutcome:
+        """依 member_order 逐位收集部分解密，DLEQ 不通過的丟掉、找下一位補上，湊滿 t 份就合併解密。"""
+        out = DecryptOutcome(ok=False)
+        partials: dict[int, int] = {}
+        try:
+            c1 = tx.ciphertext.c1
+        except AttributeError:
+            out.error = "密文格式錯誤"
+            return out
+
+        for i in member_order:
+            if len(partials) == self.t:
+                break
+            member = self.members[i]
+            d_i, proof = member.partial_decrypt(tx, commitment, board, rng)
+            if th.dleq_verify(member.vk, c1, d_i, proof):
+                partials[i] = d_i
+            else:
+                out.rejected.append(i)
+
+        out.used = sorted(partials)
+        if len(partials) < self.t:
+            out.error = f"合格的部分解密只有 {len(partials)} 份，不足門檻 {self.t}"
+            return out
+        try:
+            K = th.combine(partials, self.t)
+            plaintext = th.decrypt(K, tx.ciphertext, tx_aad(tx.tx_id, tx.sender, tx.fee_bid))
+            out.kind, out.payload = decode_plaintext(plaintext)
+        except th.DecryptionError:
+            out.error = "解密失敗：密文被竄改或 metadata（tx_id、sender、fee_bid）被改過"
+            return out
+        except (ValueError, KeyError, UnicodeDecodeError):
+            out.error = "解密內容格式錯誤"
+            return out
+        out.ok = True
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +412,7 @@ class TxResult:
     bundle_id: str | None = None
     encrypted: bool = False
     decrypted: bool = False
+    decrypted_by: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -266,10 +422,12 @@ class BlockRecord:
     order: list[str]
     order_commitment: str
     results: list[TxResult]
-    decrypted_by: list[int]
+    decrypted_by: list[int]          # 這個區塊中參與解密的委員（聯集）
+    rejected_members: list[int]      # DLEQ 驗證沒通過、被丟掉的委員
     pool_before: tuple[float, float]  # (ETH, USDC)
     pool_after: tuple[float, float]
     builder_log: list[str]
+    decrypt_log: list[str]
 
     def result(self, tx_id: str) -> TxResult:
         for r in self.results:
@@ -278,26 +436,22 @@ class BlockRecord:
         raise KeyError(tx_id)
 
 
-def _apply_tx(tx: Tx, pool: Pool, bundle_id: str | None) -> TxResult:
-    """執行一筆交易，永不丟出例外；失敗時池子不變。"""
-    res = TxResult(tx_id=tx.tx_id, sender=tx.sender, kind=tx.kind, status=FAILED,
+def _apply_tx(tx: Tx, kind: str | None, payload: dict | None, pool: Pool,
+              bundle_id: str | None) -> TxResult:
+    """執行一筆交易（加密交易傳入解密後的 kind、payload），永不丟出例外；失敗時池子不變。"""
+    res = TxResult(tx_id=tx.tx_id, sender=tx.sender, kind=kind, status=FAILED,
                    bundle_id=bundle_id, encrypted=tx.encrypted)
 
-    if tx.encrypted and tx.payload is None:
-        res.error = "加密交易：門檻解密尚未實作（M3）"
-        return res
-
-    if tx.kind == TRANSFER:
+    if kind == TRANSFER:
         # 本專案沒有帳戶餘額模型，轉帳只記錄、不改變池子
         res.status = SUCCESS
         return res
 
-    p = tx.payload
     try:
-        res.token_in = p["token_in"]
-        res.amount_in = float(p["amount_in"])
-        res.min_out = float(p.get("min_out", 0.0))
-    except (KeyError, TypeError, ValueError):
+        res.token_in = payload["token_in"]
+        res.amount_in = float(payload["amount_in"])
+        res.min_out = float(payload.get("min_out", 0.0))
+    except (KeyError, TypeError, ValueError, AttributeError):
         res.error = "payload 格式錯誤"
         return res
 
@@ -311,24 +465,82 @@ def _apply_tx(tx: Tx, pool: Pool, bundle_id: str | None) -> TxResult:
     return res
 
 
-def execute_block(block: Block, pool: Pool) -> BlockRecord:
-    """依承諾的順序在 pool 上執行（會直接改變 pool）。
+def _decrypt_phase(block: Block, committee: Committee | None, board: CommitmentBoard,
+                   rng: random.Random | None, log: list[str]) -> dict[str, DecryptOutcome]:
+    """第 3 步：對區塊中每筆加密交易收集部分解密並解密（此時順序承諾已公開）。"""
+    outcomes: dict[str, DecryptOutcome] = {}
+    encrypted = [tx for u in block.units for tx in _unit_txs(u) if tx.encrypted]
+    if not encrypted:
+        return outcomes
+    if committee is None:
+        for tx in encrypted:
+            outcomes[tx.tx_id] = DecryptOutcome(ok=False, error="沒有委員會，加密交易無法解密")
+        log.append("區塊中有加密交易，但沒有委員會可以解密")
+        return outcomes
 
-    一般交易失敗只影響自己；bundle 中任一筆失敗，整組回滾、池子狀態還原。
+    member_order = sorted(committee.members)
+    if rng is not None:
+        rng.shuffle(member_order)
+    for tx in encrypted:
+        out = committee.decrypt_tx(tx, block.order_commitment, board, member_order, rng)
+        outcomes[tx.tx_id] = out
+        for i in out.rejected:
+            log.append(f"{tx.tx_id}：委員 {i} 的部分解密沒通過 DLEQ 驗證，已丟棄，改找下一位委員")
+        names = "、".join(str(i) for i in out.used)
+        if out.ok:
+            log.append(f"{tx.tx_id}：委員 {names} 確認順序承諾已公開後交出部分解密（DLEQ 驗證通過），"
+                       f"合併 {committee.t} 份後解密成功")
+        else:
+            log.append(f"{tx.tx_id}：{out.error}")
+    return outcomes
+
+
+def execute_block(block: Block, pool: Pool, committee: Committee | None = None,
+                  board: CommitmentBoard | None = None,
+                  rng: random.Random | None = None) -> BlockRecord:
+    """先承諾順序，再解密，最後依承諾的順序在 pool 上執行（會直接改變 pool）。
+
+    2. 在公告板公開 order_commitment
+    3. 委員對加密交易交出部分解密（rng 決定委員的回應順序）
+    4. 依承諾的順序執行：一般交易失敗只影響自己；bundle 中任一筆失敗，整組回滾、池子狀態還原。
+       解密失敗的交易標記為 failed。
     """
+    board = board if board is not None else CommitmentBoard()
+    board.publish(block.order_commitment, block.order)
+    decrypt_log = [f"順序承諾已公開：{block.order_commitment[:16]}…"]
+    outcomes = _decrypt_phase(block, committee, board, rng, decrypt_log)
+
+    def plain(tx: Tx) -> tuple[str | None, dict | None, DecryptOutcome | None]:
+        if not tx.encrypted:
+            return tx.kind, tx.payload, None
+        out = outcomes[tx.tx_id]
+        return out.kind, out.payload, out
+
+    def run(tx: Tx, bundle_id: str | None) -> TxResult:
+        kind, payload, out = plain(tx)
+        if out is not None and not out.ok:
+            r = TxResult(tx_id=tx.tx_id, sender=tx.sender, kind=None, status=FAILED,
+                         error=out.error, bundle_id=bundle_id, encrypted=True,
+                         decrypted_by=list(out.used))
+            return r
+        r = _apply_tx(tx, kind, payload, pool, bundle_id)
+        if out is not None:
+            r.decrypted, r.decrypted_by = True, list(out.used)
+        return r
+
     pool_before = (pool.reserve_eth, pool.reserve_usdc)
     results: list[TxResult] = []
 
     for unit in block.units:
         if isinstance(unit, Tx):
-            results.append(_apply_tx(unit, pool, None))
+            results.append(run(unit, None))
             continue
 
         snapshot = (pool.reserve_eth, pool.reserve_usdc)
         group = []
         failed = None
         for tx in unit.items:
-            r = _apply_tx(tx, pool, unit.bundle_id)
+            r = run(tx, unit.bundle_id)
             group.append(r)
             if r.status == FAILED:
                 failed = r
@@ -338,12 +550,15 @@ def execute_block(block: Block, pool: Pool) -> BlockRecord:
             reason = f"bundle {unit.bundle_id} 回滾：{failed.tx_id} 失敗（{failed.error}）"
             group = []
             for tx in unit.items:
-                p = tx.payload or {}
-                group.append(TxResult(tx_id=tx.tx_id, sender=tx.sender, kind=tx.kind,
+                kind, payload, out = plain(tx)
+                p = payload or {}
+                group.append(TxResult(tx_id=tx.tx_id, sender=tx.sender, kind=kind,
                                       status=FAILED, token_in=p.get("token_in"),
                                       amount_in=p.get("amount_in"), min_out=p.get("min_out"),
                                       error=reason, bundle_id=unit.bundle_id,
-                                      encrypted=tx.encrypted))
+                                      encrypted=tx.encrypted,
+                                      decrypted=bool(out and out.ok),
+                                      decrypted_by=list(out.used) if out else []))
         results.extend(group)
 
     executed = [r.tx_id for r in results]
@@ -353,8 +568,10 @@ def execute_block(block: Block, pool: Pool) -> BlockRecord:
         order=list(block.order),
         order_commitment=block.order_commitment,
         results=results,
-        decrypted_by=[],
+        decrypted_by=sorted({i for o in outcomes.values() if o.ok for i in o.used}),
+        rejected_members=sorted({i for o in outcomes.values() for i in o.rejected}),
         pool_before=pool_before,
         pool_after=(pool.reserve_eth, pool.reserve_usdc),
         builder_log=list(block.builder_log),
+        decrypt_log=decrypt_log,
     )

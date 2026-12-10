@@ -1,20 +1,25 @@
-"""Mempool、Builder、Bundle 原子性、順序承諾的測試。
+"""Mempool、Builder、Bundle 原子性、順序承諾、委員會解密流程的測試。"""
 
-「順序承諾公開前委員拒絕部分解密」在 M3 加入。
-"""
+import random
 
 import pytest
 
+from mev import threshold as th
 from mev.amm import ETH, USDC, default_pool
 from mev.chain import (
     FAILED,
     SUCCESS,
     Builder,
     Bundle,
+    Committee,
+    CommitmentBoard,
+    CommitmentNotPublishedError,
     Mempool,
     Tx,
+    TxNotCommittedError,
     TxRef,
     compute_order_commitment,
+    encrypt_tx,
     execute_block,
 )
 
@@ -72,8 +77,10 @@ def test_view_hides_encrypted_content():
     assert secret.sender == "carol"
     assert secret.fee_bid == 1.0
     assert secret.ciphertext_len == 64
+    assert secret.ciphertext == b"\x01" * 64  # 密文本身公開，只是看不懂
     assert secret.kind is None
     assert secret.payload is None
+    assert plain.ciphertext is None
 
 
 def test_view_returns_copies():
@@ -228,7 +235,7 @@ def test_commitment_is_unambiguous():
     assert compute_order_commitment(["ab", "c"]) != compute_order_commitment(["a", "bc"])
 
 
-def test_encrypted_tx_fails_until_m3_and_others_continue():
+def test_encrypted_tx_without_committee_fails_and_others_continue():
     pool = default_pool()
     mp = Mempool()
     mp.submit(encrypted_tx("secret", fee_bid=9))
@@ -236,6 +243,7 @@ def test_encrypted_tx_fails_until_m3_and_others_continue():
     record = execute_block(Builder().build(mp), pool)
     assert record.result("secret").status == FAILED
     assert record.result("secret").encrypted is True
+    assert "委員會" in record.result("secret").error
     assert record.result("plain").status == SUCCESS
 
 
@@ -247,3 +255,119 @@ def test_transfer_succeeds_without_touching_pool():
     record = execute_block(Builder().build(mp), pool)
     assert record.result("tr").status == SUCCESS
     assert (pool.reserve_eth, pool.reserve_usdc) == before
+
+
+# ---------------------------------------------------------------------------
+# 委員會：先承諾順序，再解密
+# ---------------------------------------------------------------------------
+
+SWAP_PAYLOAD = {"token_in": USDC, "amount_in": 2_000.0, "min_out": 0.0}
+
+
+@pytest.fixture(scope="module")
+def committee():
+    return Committee(5, 3, rng=random.Random(11))
+
+
+def enc_swap(committee, tx_id="enc", sender="carol", fee_bid=3.0, payload=SWAP_PAYLOAD):
+    return encrypt_tx(tx_id, sender, "swap", payload, fee_bid, committee.pk, rng=random.Random(5))
+
+
+def test_encrypt_tx_hides_payload(committee):
+    tx = enc_swap(committee)
+    assert tx.encrypted and tx.payload is None and tx.kind is None
+    assert isinstance(tx.ciphertext, th.Ciphertext)
+    assert b"2000" not in tx.ciphertext.to_bytes()
+
+
+def test_member_refuses_before_commitment_published(committee):
+    tx = enc_swap(committee)
+    board = CommitmentBoard()
+    commitment = compute_order_commitment([tx.tx_id])
+    member = committee.members[1]
+    with pytest.raises(CommitmentNotPublishedError):
+        member.partial_decrypt(tx, commitment, board)
+
+    board.publish(commitment, [tx.tx_id])
+    d_1, proof = member.partial_decrypt(tx, commitment, board)
+    assert th.dleq_verify(member.vk, tx.ciphertext.c1, d_1, proof)
+
+
+def test_member_refuses_tx_not_in_committed_order(committee):
+    tx = enc_swap(committee)
+    board = CommitmentBoard()
+    commitment = compute_order_commitment(["other"])
+    board.publish(commitment, ["other"])
+    with pytest.raises(TxNotCommittedError):
+        committee.members[1].partial_decrypt(tx, commitment, board)
+
+
+def test_board_rejects_mismatched_commitment():
+    with pytest.raises(ValueError):
+        CommitmentBoard().publish(compute_order_commitment(["a", "b"]), ["b", "a"])
+
+
+def test_encrypted_tx_decrypted_after_commitment_and_executed(committee):
+    pool = default_pool()
+    mp = Mempool()
+    mp.submit(enc_swap(committee, fee_bid=3.0))
+    mp.submit(swap_tx("plain", amount=1_000.0, fee_bid=1.0))
+    block = Builder().build(mp)
+    board = CommitmentBoard()
+    record = execute_block(block, pool, committee=committee, board=board, rng=random.Random(0))
+
+    assert board.is_published(block.order_commitment)
+    enc = record.result("enc")
+    assert enc.status == SUCCESS
+    assert enc.encrypted and enc.decrypted
+    assert len(enc.decrypted_by) == 3
+    assert enc.amount_out == pytest.approx(default_pool().quote(USDC, 2_000.0), rel=1e-12)
+    assert record.decrypted_by == enc.decrypted_by
+    assert [r.tx_id for r in record.results] == record.order == ["enc", "plain"]
+    assert compute_order_commitment(record.order) == record.order_commitment
+    assert any("解密成功" in line for line in record.decrypt_log)
+
+
+def test_moved_ciphertext_with_changed_fee_bid_fails(committee):
+    """把密文搬到改過 fee_bid 的交易底下：AAD 不符，解密失敗，其他交易照常執行。"""
+    pool = default_pool()
+    original = enc_swap(committee, fee_bid=3.0)
+    forged = Tx(original.tx_id, original.sender, None, None, 50.0,
+                encrypted=True, ciphertext=original.ciphertext)
+    mp = Mempool()
+    mp.submit(forged)
+    mp.submit(swap_tx("plain", fee_bid=1.0))
+    record = execute_block(Builder().build(mp), pool, committee=committee)
+    assert record.result("enc").status == FAILED
+    assert "解密失敗" in record.result("enc").error
+    assert record.result("plain").status == SUCCESS
+
+
+def test_malicious_member_is_caught_by_dleq_and_replaced():
+    committee = Committee(5, 3, rng=random.Random(12))
+    committee.members[1].malicious = True
+    mp = Mempool()
+    mp.submit(enc_swap(committee))
+    block = Builder().build(mp)
+
+    # rng=None 時委員依編號 1, 2, 3, … 回應：委員 1 第一個交出錯誤份額
+    record = execute_block(block, default_pool(), committee=committee)
+    enc = record.result("enc")
+    assert enc.status == SUCCESS
+    assert enc.decrypted_by == [2, 3, 4]
+    assert record.rejected_members == [1]
+    assert any("委員 1" in line and "DLEQ" in line for line in record.decrypt_log)
+
+
+def test_too_few_honest_members_fails():
+    committee = Committee(5, 3, rng=random.Random(13))
+    for i in (1, 2, 3):
+        committee.members[i].malicious = True
+    mp = Mempool()
+    mp.submit(enc_swap(committee))
+    mp.submit(swap_tx("plain", fee_bid=1.0))
+    record = execute_block(Builder().build(mp), default_pool(), committee=committee)
+    assert record.result("enc").status == FAILED
+    assert "不足門檻" in record.result("enc").error
+    assert record.result("plain").status == SUCCESS
+    assert record.decrypted_by == []

@@ -13,11 +13,15 @@ v(x) 隨 x 單調遞減，可行解是區間 [0, x_max]。
 
 from __future__ import annotations
 
+import dataclasses
 import math
+import random
 from dataclasses import dataclass
 
+from mev import threshold as th
 from mev.amm import ETH, USDC, Pool, SlippageError, get_amount_out
-from mev.chain import SWAP, Bundle, Mempool, MempoolEntry, Tx, TxRef
+from mev.chain import (SWAP, Bundle, Mempool, MempoolEntry, Tx, TxRef, decode_plaintext,
+                       encrypt_tx, tx_aad)
 
 BINARY_SEARCH_ITERATIONS = 80
 TERNARY_SEARCH_ITERATIONS = 100
@@ -38,20 +42,21 @@ class Victim:
     slippage: float
     fee_bid: float = 5.0
 
-    def make_tx(self, pool: Pool, tx_id: str) -> Tx:
-        """min_out = quote × (1 − slippage)，quote 依下單當下的池子計算。"""
+    def make_tx(self, pool: Pool, tx_id: str, pk: int | None = None,
+                rng: random.Random | None = None) -> Tx:
+        """min_out = quote × (1 − slippage)，quote 依下單當下的池子計算。
+
+        給了委員會公鑰 pk 時送出加密交易（勾選「加密交易」）。
+        """
         quote = pool.quote(USDC, self.amount_usdc)
-        return Tx(
-            tx_id=tx_id,
-            sender=self.name,
-            kind=SWAP,
-            payload={
-                "token_in": USDC,
-                "amount_in": float(self.amount_usdc),
-                "min_out": quote * (1 - self.slippage),
-            },
-            fee_bid=self.fee_bid,
-        )
+        payload = {
+            "token_in": USDC,
+            "amount_in": float(self.amount_usdc),
+            "min_out": quote * (1 - self.slippage),
+        }
+        if pk is not None:
+            return encrypt_tx(tx_id, self.name, SWAP, payload, self.fee_bid, pk, rng)
+        return Tx(tx_id=tx_id, sender=self.name, kind=SWAP, payload=payload, fee_bid=self.fee_bid)
 
 
 # ---------------------------------------------------------------------------
@@ -145,13 +150,20 @@ class SandwichBot:
 
     多位受害者時依利潤由大到小貪婪處理，所有夾擊依序合成一個 bundle
     （機器人模擬的順序就等於實際執行的順序）。
+
+    stolen_shares（第三幕）：串通的委員交出的份額 {i: x_i}。湊滿門檻 t 份時，
+    機器人在順序承諾公開前就自己執行 partial_decrypt 和 combine，解開加密交易。
     """
 
-    def __init__(self, gas_cost_usdc: float = 20.0, name: str = "bot"):
+    def __init__(self, gas_cost_usdc: float = 20.0, name: str = "bot",
+                 stolen_shares: dict[int, int] | None = None, threshold_t: int = 3):
         self.gas_cost_usdc = float(gas_cost_usdc)
         self.name = name
+        self.stolen_shares = dict(stolen_shares or {})
+        self.threshold_t = threshold_t
         self.logs: list[str] = []
         self.decisions: list[BotDecision] = []
+        self.colluded_tx_ids: list[str] = []
         self._counter = 0
 
     def log(self, msg: str) -> None:
@@ -159,14 +171,39 @@ class SandwichBot:
 
     # --- 1. 掃描 mempool -----------------------------------------------------
 
+    def _try_collude(self, e: MempoolEntry) -> MempoolEntry | None:
+        """用偷來的份額在排序前解開加密交易；份額不足或解密失敗時回傳 None。"""
+        if not self.stolen_shares:
+            self.log(f"{e.tx_id}：加密交易（密文 {e.ciphertext_len} bytes），無法解析內容，略過")
+            return None
+        if len(self.stolen_shares) < self.threshold_t:
+            self.log(f"{e.tx_id}：加密交易；手上只有 {len(self.stolen_shares)} 份委員份額，"
+                     f"不足門檻 {self.threshold_t}，無法解開，略過")
+            return None
+        members = sorted(self.stolen_shares)[: self.threshold_t]
+        try:
+            c1 = e.ciphertext.c1
+            partials = {i: th.partial_decrypt(self.stolen_shares[i], c1) for i in members}
+            K = th.combine(partials, self.threshold_t)
+            kind, payload = decode_plaintext(
+                th.decrypt(K, e.ciphertext, tx_aad(e.tx_id, e.sender, e.fee_bid)))
+        except (AttributeError, ValueError, KeyError, th.DecryptionError) as err:
+            self.log(f"{e.tx_id}：加密交易；串通解密失敗（{err}），略過")
+            return None
+        names = "、".join(str(i) for i in members)
+        self.log(f"{e.tx_id}：串通！用委員 {names} 的份額，在順序承諾公開前解開加密交易")
+        self.colluded_tx_ids.append(e.tx_id)
+        return dataclasses.replace(e, kind=kind, payload=payload)
+
     def _parse_targets(self, view: list[MempoolEntry]) -> list[MempoolEntry]:
         targets = []
         for e in view:
             if e.sender == self.name:
                 continue
             if e.encrypted:
-                self.log(f"{e.tx_id}：加密交易（密文 {e.ciphertext_len} bytes），無法解析內容，略過")
-                continue
+                e = self._try_collude(e)
+                if e is None:
+                    continue
             if e.kind != SWAP:
                 self.log(f"{e.tx_id}：不是 swap（{e.kind}），略過")
                 continue

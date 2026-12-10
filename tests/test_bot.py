@@ -209,3 +209,48 @@ def test_multiple_victims_greedy_single_bundle():
     )
     realized = usdc_flow - bot.gas_cost_usdc * 2 * len(refs)
     assert realized == pytest.approx(expected_total, rel=REL)
+
+
+# ---------------------------------------------------------------------------
+# 第三幕：串通的機器人
+# ---------------------------------------------------------------------------
+
+def _encrypted_victim_setup(seed=21):
+    import random as _random
+
+    from mev.chain import Committee
+
+    committee = Committee(5, 3, rng=_random.Random(seed))
+    pool = default_pool()
+    mp = Mempool()
+    tx = Victim("victim", 20_000, 0.01).make_tx(pool, "victim-1", pk=committee.pk)
+    mp.submit(tx)
+    return committee, pool, mp
+
+
+def test_honest_bot_cannot_read_encrypted_victim():
+    committee, pool, mp = _encrypted_victim_setup()
+    bot = SandwichBot()
+    assert bot.act(mp, pool) == []
+    assert any("無法解析" in line for line in bot.logs)
+
+
+def test_colluding_bot_with_t_shares_attacks():
+    committee, pool, mp = _encrypted_victim_setup()
+    bot = SandwichBot(stolen_shares=committee.shares_of([1, 4, 5]), threshold_t=3)
+    bundles = bot.act(mp, pool)
+    assert len(bundles) == 1
+    assert bot.colluded_tx_ids == ["victim-1"]
+    assert any("串通" in line for line in bot.logs)
+
+    record = execute_block(Builder().build(mp, bundles), pool, committee=committee)
+    assert [r.sender for r in record.results] == ["bot", "victim", "bot"]
+    assert all(r.status == SUCCESS for r in record.results)
+    assert record.result("victim-1").decrypted
+
+
+def test_colluding_bot_with_too_few_shares_gives_up():
+    committee, pool, mp = _encrypted_victim_setup()
+    bot = SandwichBot(stolen_shares=committee.shares_of([2, 3]), threshold_t=3)
+    assert bot.act(mp, pool) == []
+    assert any("不足門檻" in line for line in bot.logs)
