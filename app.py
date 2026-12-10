@@ -102,15 +102,16 @@ CSS = f"""
   --display: "Chakra Petch", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
   --mono: "JetBrains Mono", Consolas, monospace;
 }}
-.block-container {{ padding-top: 2.2rem; max-width: 1400px; }}
+/* 頂端工具列約 64px 高，內容要從它下面開始，否則標題會被蓋住 */
+.block-container {{ padding-top: 4.5rem; padding-bottom: 2rem; max-width: 1400px; }}
 h1, h2, h3 {{ letter-spacing: .01em; }}
 
 /* 頁首 */
 .hero {{ display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
-  gap: 8px 32px; margin-bottom: 18px; }}
-.hero-act {{ font-family: var(--display); font-weight: 600; font-size: 2.3rem; line-height: 1.1; }}
+  gap: 8px 32px; margin-bottom: 10px; }}
+.hero-act {{ font-family: var(--display); font-weight: 600; font-size: 2rem; line-height: 1.15; }}
 .hero-act .act-no {{ color: var(--muted); font-weight: 500; margin-right: .5em; }}
-.hero-sub {{ color: var(--muted); font-size: .95rem; margin-top: 6px; }}
+.hero-sub {{ color: var(--muted); font-size: .9rem; margin-top: 4px; }}
 .verdict {{ font-family: var(--display); font-weight: 600; font-size: 1.15rem; padding: 8px 16px;
   border-radius: 999px; border: 1.5px solid; white-space: nowrap; }}
 .verdict.bad {{ color: var(--attacker); border-color: var(--attacker); background: rgba(255,77,94,.08); }}
@@ -118,8 +119,8 @@ h1, h2, h3 {{ letter-spacing: .01em; }}
 .verdict.neutral {{ color: var(--muted); border-color: var(--line); }}
 
 /* 流程：排序 → 公開承諾 → 委員解密 → 執行 */
-.flow {{ display: flex; gap: 0; margin: 4px 0 26px; flex-wrap: wrap; }}
-.flow .step {{ position: relative; flex: 1 1 170px; padding: 12px 18px 12px 30px; background: var(--panel);
+.flow {{ display: flex; gap: 0; margin: 0 0 10px; flex-wrap: wrap; }}
+.flow .step {{ position: relative; flex: 1 1 170px; padding: 8px 18px 8px 30px; background: var(--panel);
   border-top: 2px solid var(--line); clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 50%,
   calc(100% - 16px) 100%, 0 100%, 16px 50%); margin-right: -8px;
   animation: lit .45s ease-out both; animation-delay: calc(var(--i) * .3s); }}
@@ -139,12 +140,13 @@ h1, h2, h3 {{ letter-spacing: .01em; }}
 @keyframes lit {{ from {{ opacity: .2; }} to {{ opacity: 1; }} }}
 
 /* 區塊標題 */
-.sec {{ font-family: var(--display); font-weight: 600; font-size: 1.25rem; margin: 0 0 4px; }}
-.sec-note {{ color: var(--muted); font-size: .88rem; margin: 0 0 14px; }}
+.sec {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin: 0 0 4px; }}
+.sec b {{ font-family: var(--display); font-weight: 600; font-size: 1.2rem; }}
+.sec span {{ color: var(--muted); font-size: .85rem; }}
 
 /* Mempool：攻擊者視角，像一個監視終端 */
 .st-key-panel_mempool {{ background: #070C18; border: 1px solid var(--line); border-radius: 10px;
-  padding: 18px 20px; }}
+  padding: 14px 18px; }}
 .tx {{ border: 1px solid var(--line); border-left: 3px solid var(--victim); border-radius: 0;
   padding: 10px 14px; margin-bottom: 10px; background: var(--panel); }}
 .tx-head {{ display: flex; gap: 12px; align-items: baseline; font-size: .85rem; color: var(--muted); }}
@@ -155,46 +157,46 @@ h1, h2, h3 {{ letter-spacing: .01em; }}
 .cipher {{ font-family: var(--mono); font-size: .9rem; color: var(--muted); word-break: break-all; margin-top: 6px; }}
 .unreadable {{ display: inline-block; margin-left: 10px; padding: 1px 10px; border: 1px solid var(--muted);
   border-radius: 999px; font-size: .8rem; color: var(--text); }}
-.log-title {{ font-size: .85rem; color: var(--muted); margin: 18px 0 6px; }}
-.log {{ font-family: var(--mono); font-size: .84rem; line-height: 1.65; color: #C9D3EA; }}
+.log-title {{ font-size: .85rem; color: var(--muted); margin: 12px 0 4px; }}
+.log {{ font-family: var(--mono); font-size: .82rem; line-height: 1.5; color: #C9D3EA; }}
 .log div {{ padding-left: 1.2em; text-indent: -1.2em; }}
 .log .p {{ color: var(--attacker); margin-right: .5em; }}
 
 /* 主視覺：區塊順序畫成三明治 */
-.stack {{ display: flex; flex-direction: column; gap: 8px; }}
-.layer {{ padding: 14px 20px; border: 1.5px solid; border-radius: 10px; animation: drop .4s ease-out both;
+.stack {{ display: flex; flex-direction: column; gap: 6px; }}
+.layer {{ padding: 9px 20px; border: 1.5px solid; border-radius: 10px; animation: drop .4s ease-out both;
   animation-delay: calc(.9s + var(--i) * .18s); }}
 .layer.attacker {{ color: var(--attacker); border-color: var(--attacker); background: rgba(255,77,94,.13); }}
 .layer.victim {{ color: var(--victim); border-color: var(--victim); background: rgba(77,163,255,.14);
-  margin: 0 22px; padding: 18px 22px; }}
+  margin: 0 22px; padding: 11px 22px; }}
 .layer.other {{ color: var(--muted); border-color: var(--line); background: var(--panel); margin: 0 22px; }}
-.layer.top {{ border-radius: 46px 46px 10px 10px; padding-top: 20px; }}
-.layer.bottom {{ border-radius: 10px 10px 46px 46px; padding-bottom: 20px; }}
+.layer.top {{ border-radius: 40px 40px 10px 10px; padding-top: 13px; }}
+.layer.bottom {{ border-radius: 10px 10px 40px 40px; padding-bottom: 13px; }}
 .layer.top.bottom {{ border-radius: 10px; }}
 .layer-head {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: .85rem; }}
 .layer-head .tag {{ font-weight: 700; padding: 1px 10px; border-radius: 999px; color: var(--ink); white-space: nowrap; }}
 .layer-head .id {{ white-space: nowrap; }}
-.layer-enc {{ font-size: .88rem; color: var(--committee); margin-top: 6px; }}
+.layer-enc {{ font-size: .85rem; color: var(--committee); margin-top: 3px; }}
 .layer.attacker .tag {{ background: var(--attacker); }}
 .layer.victim .tag {{ background: var(--victim); }}
 .layer.other .tag {{ background: var(--muted); }}
 .layer-head .pos {{ font-family: var(--display); font-weight: 600; opacity: .8; }}
 .layer-head .id {{ color: var(--muted); }}
 .layer-head .enc {{ margin-left: auto; color: var(--committee); }}
-.layer-main {{ font-family: var(--display); font-weight: 600; font-size: 1.35rem; color: var(--text); margin-top: 6px; }}
-.layer-note {{ font-size: .92rem; color: var(--text); opacity: .85; margin-top: 2px; }}
+.layer-main {{ font-family: var(--display); font-weight: 600; font-size: 1.22rem; color: var(--text); margin-top: 3px; }}
+.layer-note {{ font-size: .88rem; color: var(--text); opacity: .85; margin-top: 1px; }}
 .layer.failed .layer-main {{ text-decoration: line-through; opacity: .6; }}
-.crumb {{ border: 1.5px dashed var(--line); color: var(--muted); padding: 14px 20px; font-size: .95rem; }}
+.crumb {{ border: 1.5px dashed var(--line); color: var(--muted); padding: 10px 20px; font-size: .92rem; }}
 .crumb.top {{ border-radius: 46px 46px 10px 10px; text-align: center; }}
 .crumb.bottom {{ border-radius: 10px 10px 46px 46px; text-align: center; }}
 @keyframes drop {{ from {{ opacity: 0; transform: translateY(-10px); }} to {{ opacity: 1; transform: none; }} }}
 
 /* 結果：一條數字帶，用細線分隔，不做成四張卡片 */
 .st-key-results {{ border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-  padding: 14px 0 10px; margin: 14px 0 22px; }}
+  padding: 8px 0 4px; margin: 0 0 14px; }}
 .st-key-results [data-testid="stColumn"] + [data-testid="stColumn"] {{ border-left: 1px solid var(--line); padding-left: 1.2rem; }}
 [data-testid="stMetricLabel"] p {{ font-size: .95rem; color: var(--muted); }}
-[data-testid="stMetricValue"] {{ font-family: var(--display); font-weight: 600; font-size: 2.1rem; }}
+[data-testid="stMetricValue"] {{ font-family: var(--display); font-weight: 600; font-size: 1.9rem; }}
 [class*="st-key-m_victim"] [data-testid="stMetricValue"] {{ color: var(--victim); }}
 [class*="st-key-m_loss_bad"] [data-testid="stMetricValue"],
 [class*="st-key-m_profit_bad"] [data-testid="stMetricValue"] {{ color: var(--attacker); }}
@@ -512,7 +514,7 @@ def empty_state() -> None:
 
 
 def section(title: str, note: str | None = None) -> None:
-    st.html(f'<div class="sec">{esc(title)}</div>' + (f'<p class="sec-note">{esc(note)}</p>' if note else ""))
+    st.html(f'<div class="sec"><b>{esc(title)}</b>' + (f'<span>{esc(note)}</span>' if note else "") + '</div>')
 
 
 def main() -> None:
