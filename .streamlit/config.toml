@@ -1,0 +1,21 @@
+# Streamlit 介面主題：深墨藍底，顏色只用來表示角色（見 app.py 開頭的色票）
+[theme]
+base = "dark"
+primaryColor = "#4DA3FF"            # 你（受害者）的藍：下單用的按鈕、滑桿、勾選框
+backgroundColor = "#0A1020"
+secondaryBackgroundColor = "#141C33"
+textColor = "#E8EEF9"
+borderColor = "#25304D"
+baseRadius = "8px"
+baseFontSize = 17
+# 沒有網路時會退回 Windows 內建的微軟正黑體
+font = "Noto Sans TC:https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap, Microsoft JhengHei, sans-serif"
+headingFont = "Chakra Petch:https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&display=swap, Noto Sans TC, Microsoft JhengHei, sans-serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, Consolas, monospace"
+showSidebarBorder = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

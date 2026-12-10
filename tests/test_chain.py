@@ -181,6 +181,8 @@ def test_bundle_atomicity_rolls_back_pool():
     # 存量必須和執行前完全相同（不是近似）
     assert (pool.reserve_eth, pool.reserve_usdc) == before
     assert record.pool_after == before
+    # 回滾後每筆紀錄的池子狀態也都是原狀
+    assert all(r.pool_after == before for r in record.results)
 
 
 def test_loose_tx_continues_after_failed_bundle():
@@ -229,6 +231,24 @@ def test_execution_order_matches_commitment():
     assert compute_order_commitment(executed) == record.order_commitment
     # 順序不同，承諾就不同
     assert compute_order_commitment(list(reversed(executed))) != record.order_commitment
+
+
+def test_pool_after_tracks_each_tx():
+    pool = default_pool()
+    mp = Mempool()
+    mp.submit(swap_tx("a", amount=1_000.0, fee_bid=3))
+    mp.submit(swap_tx("fail", amount=1_000.0, min_out=1e6, fee_bid=2))
+    mp.submit(swap_tx("b", sender="bob", token_in=ETH, amount=0.5, fee_bid=1))
+    record = execute_block(Builder().build(mp), pool)
+
+    replay = default_pool()
+    replay.swap(USDC, 1_000.0)
+    assert record.result("a").pool_after == pytest.approx((replay.reserve_eth, replay.reserve_usdc), rel=1e-12)
+    # 失敗的交易不動池子，紀錄的是和前一筆相同的狀態
+    assert record.result("fail").pool_after == record.result("a").pool_after
+    replay.swap(ETH, 0.5)
+    assert record.result("b").pool_after == pytest.approx((replay.reserve_eth, replay.reserve_usdc), rel=1e-12)
+    assert record.results[-1].pool_after == record.pool_after
 
 
 def test_commitment_is_unambiguous():

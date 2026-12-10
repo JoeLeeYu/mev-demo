@@ -413,6 +413,8 @@ class TxResult:
     encrypted: bool = False
     decrypted: bool = False
     decrypted_by: list[int] = field(default_factory=list)
+    # 這筆交易處理完後的池子存量 (ETH, USDC)；bundle 回滾時是回滾後的存量。給 UI 畫價格走勢
+    pool_after: tuple[float, float] | None = None
 
 
 @dataclass
@@ -533,7 +535,9 @@ def execute_block(block: Block, pool: Pool, committee: Committee | None = None,
 
     for unit in block.units:
         if isinstance(unit, Tx):
-            results.append(run(unit, None))
+            r = run(unit, None)
+            r.pool_after = (pool.reserve_eth, pool.reserve_usdc)
+            results.append(r)
             continue
 
         snapshot = (pool.reserve_eth, pool.reserve_usdc)
@@ -541,6 +545,7 @@ def execute_block(block: Block, pool: Pool, committee: Committee | None = None,
         failed = None
         for tx in unit.items:
             r = run(tx, unit.bundle_id)
+            r.pool_after = (pool.reserve_eth, pool.reserve_usdc)
             group.append(r)
             if r.status == FAILED:
                 failed = r
@@ -558,7 +563,8 @@ def execute_block(block: Block, pool: Pool, committee: Committee | None = None,
                                       error=reason, bundle_id=unit.bundle_id,
                                       encrypted=tx.encrypted,
                                       decrypted=bool(out and out.ok),
-                                      decrypted_by=list(out.used) if out else []))
+                                      decrypted_by=list(out.used) if out else [],
+                                      pool_after=snapshot))
         results.extend(group)
 
     executed = [r.tx_id for r in results]
