@@ -1,1 +1,249 @@
-"""Mempool、Builder、順序承諾的測試（M1、M3 實作）。"""
+"""Mempool、Builder、Bundle 原子性、順序承諾的測試。
+
+「順序承諾公開前委員拒絕部分解密」在 M3 加入。
+"""
+
+import pytest
+
+from mev.amm import ETH, USDC, default_pool
+from mev.chain import (
+    FAILED,
+    SUCCESS,
+    Builder,
+    Bundle,
+    Mempool,
+    Tx,
+    TxRef,
+    compute_order_commitment,
+    execute_block,
+)
+
+
+def swap_tx(tx_id, sender="alice", token_in=USDC, amount=1_000.0, min_out=0.0, fee_bid=1.0):
+    return Tx(
+        tx_id=tx_id,
+        sender=sender,
+        kind="swap",
+        payload={"token_in": token_in, "amount_in": amount, "min_out": min_out},
+        fee_bid=fee_bid,
+    )
+
+
+def encrypted_tx(tx_id, sender="carol", fee_bid=1.0):
+    return Tx(tx_id=tx_id, sender=sender, kind=None, payload=None, fee_bid=fee_bid,
+              encrypted=True, ciphertext=b"\x01" * 64)
+
+
+# ---------------------------------------------------------------------------
+# Tx 與 Mempool
+# ---------------------------------------------------------------------------
+
+def test_encrypted_tx_must_not_carry_payload():
+    with pytest.raises(ValueError):
+        Tx("t", "a", "swap", {"token_in": USDC}, 1.0, encrypted=True, ciphertext=b"x")
+
+
+def test_plaintext_tx_needs_valid_kind_and_payload():
+    with pytest.raises(ValueError):
+        Tx("t", "a", "mint", {"x": 1}, 1.0)
+    with pytest.raises(ValueError):
+        Tx("t", "a", "swap", None, 1.0)
+
+
+def test_mempool_rejects_duplicate_tx_id():
+    mp = Mempool()
+    mp.submit(swap_tx("t1"))
+    with pytest.raises(ValueError):
+        mp.submit(swap_tx("t1"))
+
+
+def test_view_hides_encrypted_content():
+    mp = Mempool()
+    mp.submit(swap_tx("plain", amount=500.0))
+    mp.submit(encrypted_tx("secret"))
+    plain, secret = mp.view()
+
+    assert plain.encrypted is False
+    assert plain.kind == "swap"
+    assert plain.payload["amount_in"] == 500.0
+
+    assert secret.encrypted is True
+    assert secret.tx_id == "secret"
+    assert secret.sender == "carol"
+    assert secret.fee_bid == 1.0
+    assert secret.ciphertext_len == 64
+    assert secret.kind is None
+    assert secret.payload is None
+
+
+def test_view_returns_copies():
+    mp = Mempool()
+    mp.submit(swap_tx("t1", amount=500.0))
+    mp.view()[0].payload["amount_in"] = 1e9
+    assert mp.get("t1").payload["amount_in"] == 500.0
+
+
+# ---------------------------------------------------------------------------
+# Builder 排序
+# ---------------------------------------------------------------------------
+
+def test_loose_txs_sorted_by_fee_bid_with_stable_ties():
+    mp = Mempool()
+    mp.submit(swap_tx("low", fee_bid=1))
+    mp.submit(swap_tx("high", fee_bid=9))
+    mp.submit(swap_tx("mid_a", fee_bid=5))
+    mp.submit(swap_tx("mid_b", fee_bid=5))
+    block = Builder().build(mp)
+    assert block.order == ["high", "mid_a", "mid_b", "low"]
+
+
+def test_bundle_ranked_by_total_bid_and_keeps_internal_order():
+    mp = Mempool()
+    mp.submit(swap_tx("victim", fee_bid=5))
+    mp.submit(swap_tx("whale", fee_bid=50))
+    mp.submit(swap_tx("small", fee_bid=30))
+    bundle = Bundle("b1", "bot", [
+        swap_tx("front", sender="bot", fee_bid=20),
+        TxRef("victim"),
+        swap_tx("back", sender="bot", token_in=ETH, amount=0.1, fee_bid=20),
+    ])
+    block = Builder().build(mp, [bundle])
+    # bundle 總出價 = 20 + 5 + 20 = 45：排在 whale(50) 之後、small(30) 之前
+    assert block.order == ["whale", "front", "victim", "back", "small"]
+
+
+def test_referenced_victim_not_duplicated():
+    mp = Mempool()
+    mp.submit(swap_tx("victim", fee_bid=100))
+    bundle = Bundle("b1", "bot", [swap_tx("front", sender="bot"), TxRef("victim")])
+    block = Builder().build(mp, [bundle])
+    assert block.order.count("victim") == 1
+
+
+def test_bundle_with_missing_ref_is_dropped():
+    mp = Mempool()
+    mp.submit(swap_tx("t1"))
+    bundle = Bundle("b1", "bot", [swap_tx("front", sender="bot"), TxRef("ghost")])
+    block = Builder().build(mp, [bundle])
+    assert block.order == ["t1"]
+    assert any("ghost" in line for line in block.builder_log)
+
+
+def test_conflicting_bundles_keep_higher_bid():
+    mp = Mempool()
+    mp.submit(swap_tx("victim", fee_bid=5))
+    cheap = Bundle("cheap", "bot1", [swap_tx("c_front", sender="bot1", fee_bid=1), TxRef("victim")])
+    rich = Bundle("rich", "bot2", [swap_tx("r_front", sender="bot2", fee_bid=10), TxRef("victim")])
+    block = Builder().build(mp, [cheap, rich])
+    assert block.order == ["r_front", "victim"]
+    assert any("cheap" in line for line in block.builder_log)
+
+
+def test_bundle_reusing_mempool_tx_id_is_dropped():
+    mp = Mempool()
+    mp.submit(swap_tx("t1"))
+    bundle = Bundle("b1", "bot", [swap_tx("t1", sender="bot", fee_bid=99)])
+    block = Builder().build(mp, [bundle])
+    assert block.order == ["t1"]
+    assert block.units[0].sender == "alice"
+
+
+# ---------------------------------------------------------------------------
+# 區塊執行
+# ---------------------------------------------------------------------------
+
+def test_bundle_atomicity_rolls_back_pool():
+    pool = default_pool()
+    before = (pool.reserve_eth, pool.reserve_usdc)
+
+    mp = Mempool()
+    mp.submit(swap_tx("victim", amount=10_000.0, fee_bid=5))
+    bundle = Bundle("b1", "bot", [
+        swap_tx("front", sender="bot", amount=5_000.0, fee_bid=20),
+        TxRef("victim"),
+        # 賣回的 min_out 不可能達到 → 整組回滾
+        swap_tx("back", sender="bot", token_in=ETH, amount=1.0, min_out=1e12, fee_bid=20),
+    ])
+    record = execute_block(Builder().build(mp, [bundle]), pool)
+
+    for tx_id in ("front", "victim", "back"):
+        r = record.result(tx_id)
+        assert r.status == FAILED
+        assert r.bundle_id == "b1"
+        assert "回滾" in r.error
+    # 存量必須和執行前完全相同（不是近似）
+    assert (pool.reserve_eth, pool.reserve_usdc) == before
+    assert record.pool_after == before
+
+
+def test_loose_tx_continues_after_failed_bundle():
+    pool = default_pool()
+    mp = Mempool()
+    mp.submit(swap_tx("later", amount=1_000.0, fee_bid=1))
+    bundle = Bundle("b1", "bot", [
+        swap_tx("front", sender="bot", amount=5_000.0, fee_bid=20),
+        swap_tx("back", sender="bot", token_in=ETH, amount=1.0, min_out=1e12, fee_bid=20),
+    ])
+    record = execute_block(Builder().build(mp, [bundle]), pool)
+    assert record.result("later").status == SUCCESS
+    assert record.result("later").amount_out == pytest.approx(
+        default_pool().quote(USDC, 1_000.0), rel=1e-9
+    )
+
+
+def test_failed_loose_tx_does_not_affect_others():
+    pool = default_pool()
+    mp = Mempool()
+    mp.submit(swap_tx("greedy", amount=1_000.0, min_out=1e6, fee_bid=9))
+    mp.submit(swap_tx("normal", amount=1_000.0, fee_bid=1))
+    record = execute_block(Builder().build(mp), pool)
+
+    greedy = record.result("greedy")
+    assert greedy.status == FAILED
+    assert "滑價" in greedy.error
+    assert record.result("normal").status == SUCCESS
+    # greedy 失敗沒動到池子，normal 拿到的量等於在原始池子上的報價
+    assert record.result("normal").amount_out == pytest.approx(
+        default_pool().quote(USDC, 1_000.0), rel=1e-9
+    )
+
+
+def test_execution_order_matches_commitment():
+    pool = default_pool()
+    mp = Mempool()
+    for i, bid in enumerate([3, 7, 1, 5]):
+        mp.submit(swap_tx(f"t{i}", fee_bid=bid))
+    block = Builder().build(mp)
+    record = execute_block(block, pool)
+
+    executed = [r.tx_id for r in record.results]
+    assert executed == record.order == block.order
+    assert record.order_commitment == block.order_commitment
+    assert compute_order_commitment(executed) == record.order_commitment
+    # 順序不同，承諾就不同
+    assert compute_order_commitment(list(reversed(executed))) != record.order_commitment
+
+
+def test_commitment_is_unambiguous():
+    assert compute_order_commitment(["ab", "c"]) != compute_order_commitment(["a", "bc"])
+
+
+def test_encrypted_tx_fails_until_m3_and_others_continue():
+    pool = default_pool()
+    mp = Mempool()
+    mp.submit(encrypted_tx("secret", fee_bid=9))
+    mp.submit(swap_tx("plain", fee_bid=1))
+    record = execute_block(Builder().build(mp), pool)
+    assert record.result("secret").status == FAILED
+    assert record.result("secret").encrypted is True
+    assert record.result("plain").status == SUCCESS
+
+
+def test_transfer_succeeds_without_touching_pool():
+    pool = default_pool()
+    before = (pool.reserve_eth, pool.reserve_usdc)
+    mp = Mempool()
+    mp.submit(Tx("tr", "alice", "transfer", {"to": "bob", "token": USDC, "amount": 5.0}, 1.0))
+    record = execute_block(Builder().build(mp), pool)
+    assert record.result("tr").status == SUCCESS
+    assert (pool.reserve_eth, pool.reserve_usdc) == before
