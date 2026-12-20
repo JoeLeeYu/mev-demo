@@ -1,17 +1,17 @@
-# Streamlit 介面主題：深墨藍底，顏色只用來表示角色（見 app.py 開頭的色票）
+# Streamlit 介面主題：交易所前台採用極簡亮色金融風格，工程師監控後台則於分頁內獨立渲染深色遙測介面
 [theme]
-base = "dark"
-primaryColor = "#4DA3FF"            # 你（受害者）的藍：下單用的按鈕、滑桿、勾選框
-backgroundColor = "#0A1020"
-secondaryBackgroundColor = "#141C33"
-textColor = "#E8EEF9"
-borderColor = "#25304D"
-baseRadius = "8px"
-baseFontSize = 17
-# 沒有網路時會退回 Windows 內建的微軟正黑體
-font = "Noto Sans TC:https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap, Microsoft JhengHei, sans-serif"
-headingFont = "Chakra Petch:https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&display=swap, Noto Sans TC, Microsoft JhengHei, sans-serif"
-codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, Consolas, monospace"
+base = "light"
+primaryColor = "#2563EB"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+baseRadius = "10px"
+baseFontSize = 16
+# Streamlit 每個字型設定只接受「一個字型名稱:一個網址」；中文字會自動退回系統字型（Mac 蘋方、Windows 微軟正黑體）
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap"
 showSidebarBorder = true
 
 [client]
